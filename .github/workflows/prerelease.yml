@@ -71,6 +71,29 @@ jobs:
         if: runner.os == 'Windows'
         run: npm run app:windows
 
+      - name: Fix electron-builder macOS keychain password
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs')
+          const file = require.resolve('app-builder-lib/out/codeSign/macCodeSign.js')
+          let code = fs.readFileSync(file, 'utf8')
+
+          // Backport electron-builder#10101 to the installed 23.6.0 package.
+          const replacements = [
+            ['importCerts(keychainFile, certPaths,', 'importCerts(keychainFile, keychainPassword, certPaths,'],
+            ['function importCerts(keychainFile, paths,', 'function importCerts(keychainFile, keychainPassword, paths,'],
+            ['"-s", "-k", password, keychainFile', '"-s", "-k", keychainPassword, keychainFile'],
+          ]
+          if (code.includes(replacements[2][1])) process.exit(0)
+          for (const [before, after] of replacements) {
+            if (code.split(before).length !== 2) throw new Error('Unexpected electron-builder signing implementation')
+            code = code.replace(before, after)
+          }
+          fs.writeFileSync(file, code)
+          NODE
+
       - name: mac
         if: runner.os == 'macOS'
         run: |
