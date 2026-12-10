@@ -1,10 +1,12 @@
 name: Prerelease
 
-# on:
-#   schedule:
-#     # * is a special character in YAML so you have to quote this string
-#     - cron: "5 * * * *"
-on: [workflow_dispatch]
+on:
+  workflow_dispatch:
+    inputs:
+      publish_prerelease:
+        description: Publish the installers to GitHub Releases
+        type: boolean
+        default: true
 
 jobs:
   prerelease:
@@ -14,45 +16,44 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{matrix.os}}
+    defaults:
+      run:
+        working-directory: source
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: true
 
     steps:
-      - name: init
-        uses: actions/checkout@v4
-
-      - name: set node
-        uses: actions/setup-node@v2
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: 16 #lts/*
 
-      - name: git_clone
+      - name: Clone application source
+        working-directory: .
+        env:
+          GIT_ADDRESS: ${{ secrets.GIT_ADDRESS }}
         run: |
-          ls -alF
-          rm -rf *
-          rm -rf .git
-          rm -rf .github
-          ls -alF
-
-          
-          n=0
-          until [ $n -ge 5 ]
-          do
-            git clone -b dev ${{secrets.GIT_ADDRESS}} . && break
-            n=$((n+1))
-            echo "git clone failed, retrying in 10s... ($n/5)"
-            sleep 10
+          for attempt in 1 2 3 4 5; do
+            if git clone --depth 1 --branch dev "$GIT_ADDRESS" source; then
+              echo "Source commit: $(git -C source rev-parse HEAD)"
+              exit 0
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              echo "Clone failed (attempt $attempt/5). Retrying in 10 seconds."
+              sleep 10
+            fi
           done
+          exit 1
         shell: bash
       - name: Backup original package.json
         run: cp package.json package.json.bak
       - name: Modify package.json to use the git address with username and password
-        if: startsWith(matrix.os, 'windows')
+        if: runner.os == 'Windows'
         shell: bash
         run: |
           sed -i 's|git+ssh://git@gitlab.integem.co:jingxu.yang/igame.git|git+${{ secrets.IGAME_GIT_ADDRESS }}|' package.json
       - name: Modify package.json to use GitLab https address
-        if: startsWith(matrix.os, 'macOS')
+        if: runner.os == 'macOS'
         run: |
           sed -i '' 's|git+ssh://git@gitlab.integem.co:jingxu.yang/igame.git|git+${{ secrets.IGAME_GIT_ADDRESS }}|' package.json
 
@@ -67,23 +68,51 @@ jobs:
         run: npm run rmi:old
 
       - name: win
-        if: startsWith(matrix.os, 'windows')
+        if: runner.os == 'Windows'
         run: npm run app:windows
 
       - name: mac
-        if: startsWith(matrix.os, 'macOS')
+        if: runner.os == 'macOS'
         run: |
           npm run build:prod
           npm run mac:dmg
 
+      - name: Verify installer
+        shell: bash
+        env:
+          INSTALLER_PATTERN: ${{ runner.os == 'Windows' && '*.exe' || '*.dmg' }}
+        run: |
+          installer=$(find release -maxdepth 1 -type f -name "$INSTALLER_PATTERN" -size +0c -print -quit)
+          if [ -z "$installer" ]; then
+            echo "::error::No installer matching $INSTALLER_PATTERN was created"
+            exit 1
+          fi
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ runner.os }}
+          path: |
+            source/release/*.exe
+            source/release/*.blockmap
+            source/release/latest.yml
+            source/release/*.dmg
+            source/release/*.zip
+            source/release/latest-mac.yml
+            source/release/mas-universal/*.pkg
+          retention-days: 7
+          if-no-files-found: error
+
       - name: get package
+        if: inputs.publish_prerelease
         id: package
         uses: Ireoo/get-package@v1
         with:
-          path: package.json
+          path: source/package.json
           key: version
 
       - name: Prerelease
+        if: inputs.publish_prerelease
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{steps.package.outputs.version}}-alpha
@@ -93,10 +122,10 @@ jobs:
           fail_on_unmatched_files: false
           append_body: true
           files: |
-            release/*.exe
-            release/*.blockmap
-            release/latest.yml
-            release/*.dmg
-            release/*.zip
-            release/latest-mac.yml
-            release/mas-universal/*.pkg
+            source/release/*.exe
+            source/release/*.blockmap
+            source/release/latest.yml
+            source/release/*.dmg
+            source/release/*.zip
+            source/release/latest-mac.yml
+            source/release/mas-universal/*.pkg
