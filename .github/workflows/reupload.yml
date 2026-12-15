@@ -1,0 +1,256 @@
+name: Re-upload installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Prerelease run URL or run ID (a job URL also works)
+        type: string
+        required: true
+      platform:
+        description: Only upload installers for this platform
+        type: choice
+        options: [all, macos, windows]
+        default: all
+      verify_only:
+        description: Verify saved packages without publishing
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      platform:
+        type: string
+        default: all
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  resolve:
+    name: Locate saved installers
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+      source_run: ${{ steps.find.outputs.source_run }}
+      sha: ${{ steps.find.outputs.sha }}
+    steps:
+      - name: Check source run and select one saved copy per platform
+        id: find
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST: ${{ inputs.source_run }}
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          import json, os, re, subprocess, time
+          env = os.environ
+          repo, request = env['GITHUB_REPOSITORY'], env['REQUEST'].strip()
+          prefix = re.escape(env['GITHUB_SERVER_URL'] + '/' + repo + '/actions/runs/')
+          match = re.fullmatch(r'([1-9][0-9]*)', request) or re.fullmatch(
+              prefix + r'([1-9][0-9]*)(?:/(?:job|attempts)/[0-9]+)?/?(?:[?#].*)?', request, re.I)
+          if env['REQUEST'] and not match:
+              raise SystemExit('Use a Prerelease URL from this repository or its numeric run ID.')
+          run_id = match[1] if match else env['GITHUB_RUN_ID']
+
+          def api(path):
+              for pause in [0, 5, 15]:
+                  time.sleep(pause)
+                  call = subprocess.run(['gh', 'api', f'repos/{repo}/actions/{path}'], stdout=subprocess.PIPE)
+                  if call.returncode == 0:
+                      return json.loads(call.stdout)
+              raise RuntimeError('Cannot read the Actions run. Retry this job.')
+
+          run = api(f'runs/{run_id}')
+          if not (run['head_repository']['full_name'] == repo
+                  and run['path'] == '.github/workflows/prerelease.yml'
+                  and run['event'] in ('push', 'workflow_dispatch')
+                  and run['head_branch'] in ['main']
+                  and (not request or run['status'] == 'completed')):
+              raise SystemExit('Only trusted Prerelease builds from this repository can publish.')
+          artifacts = api(f'runs/{run_id}/artifacts?per_page=100')['artifacts']
+          names = {"macos":"build-macOS","windows":"build-Windows"}
+          include = []
+          for platform, name in names.items():
+              if env['PLATFORM'] not in ('all', platform):
+                  continue
+              options = {}
+              for item in artifacts:
+                  m = re.fullmatch(re.escape(name) + r'(?:-r([0-9]+))?', item['name'])
+                  if m and not item['expired'] and item['size_in_bytes'] > 0:
+                      options[int(m[1] or 1)] = {'artifact':item['name'], 'cache':''}
+              # A release-only rerun increments run_attempt without a new build.
+              if run['run_attempt'] not in options:
+                  key = f'installer-v1-{run_id}-{platform}-'
+                  try:
+                      entries = api(f'caches?key={key}&per_page=100')['actions_caches']
+                  except RuntimeError:
+                      if not options:
+                          print('::warning::Unable to check backup for ' + platform)
+                      entries = []
+                  for entry in entries:
+                      m = re.fullmatch(re.escape(key) + r'([0-9]+)', entry['key'])
+                      if m and entry['ref'] == env['GITHUB_REF']:
+                          options.setdefault(int(m[1]), {'artifact':'', 'cache':entry['key']})
+              if not options:
+                  print(f'::warning::No saved {platform} installer. Use Prerelease → {platform} if needed.')
+                  continue
+              chosen = options[max(options)]
+              print(f"{platform}: {chosen['artifact'] or chosen['cache']}")
+              include.append({'platform':platform, **chosen})
+          if not include:
+              raise SystemExit('No matching installers. Nothing was rebuilt or published.')
+          with open(env['GITHUB_OUTPUT'], 'a') as out:
+              print(f'source_run={run_id}', file=out)
+              print('sha=' + run['head_sha'], file=out)
+              print('matrix=' + json.dumps({'include':include}), file=out)
+
+  publish:
+    name: Upload (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    needs: resolve
+    permissions:
+      actions: read
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    concurrency:
+      group: release-${{ github.repository }}-${{ matrix.platform }}
+      cancel-in-progress: false
+    steps:
+      - name: Download saved artifact
+        id: download
+        if: matrix.artifact != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: &download
+          name: ${{ matrix.artifact }}
+          run-id: ${{ needs.resolve.outputs.source_run }}
+          github-token: ${{ github.token }}
+          path: bundle/${{ matrix.platform }}
+
+      - name: Retry artifact download
+        if: steps.download.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: *download
+
+      - name: Recover emergency copy
+        if: matrix.cache != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bundle/${{ matrix.platform }}
+          key: ${{ matrix.cache }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+
+      - name: Verify installers and publish to the original version
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ needs.resolve.outputs.source_run }}
+          TARGET_SHA: ${{ needs.resolve.outputs.sha }}
+          PLATFORM: ${{ matrix.platform }}
+          LEGACY: ${{ matrix.artifact == 'build-macOS' || matrix.artifact == 'build-Windows' }}
+          VERIFY_ONLY: ${{ inputs.verify_only || false }}
+          RECOVERY: ${{ inputs.source_run != '' }}
+        run: |
+          import hashlib, json, os, pathlib, re, subprocess, time
+          env = os.environ
+          repo, platform, source = env['GITHUB_REPOSITORY'], env['PLATFORM'], env['SOURCE_RUN']
+          root = pathlib.Path('bundle') / platform
+          info = root / 'build-info.json'
+          files = {}
+          for f in root.rglob('*'):
+              if f.is_symlink():
+                  raise SystemExit('Unexpected link in package')
+              if not f.is_file() or f == info:
+                  continue
+              if (not re.fullmatch(r'[A-Za-z0-9_.+-]+', f.name) or not f.stat().st_size
+                      or f.name in files or not re.fullmatch(r'iPlayerG2-(?:Windows-)?\d+\.\d+\.\d+[-A-Za-z0-9_.]*\.(?:exe|dmg|zip|pkg)(?:\.blockmap)?|latest(?:-mac)?\.yml', f.name)):
+                  raise SystemExit('Unexpected, empty or duplicate release file')
+              files[f.name] = f
+
+          # Legacy runs do not have a manifest. Derive the tag only from the primary installer.
+          primary = {'windows':r'iPlayerG2-Windows-(\d+\.\d+\.\d+)\.exe', 'macos':r'iPlayerG2-(\d+\.\d+\.\d+)-(?:universal|x64|arm64)\.dmg'}
+          versions = {m[1] for name in files if (m := re.fullmatch(primary[platform], name))}
+          if len(versions) != 1:
+              raise SystemExit('Missing installer or ambiguous package version')
+          version = versions.pop()
+          if env['LEGACY'] != 'true':
+              manifest = json.loads(info.read_text())
+              if (manifest['platform'] != platform or manifest['run'] != source
+                      or manifest['version'] != version or sorted(manifest['files']) != sorted(files)):
+                  raise SystemExit('Package metadata does not match this run')
+          if any(not name.startswith('latest') and version not in name for name in files):
+              raise SystemExit('Mixed installer versions')
+          tag = 'v' + version + '-alpha'
+          title = '' + tag
+          link = f"{env['GITHUB_SERVER_URL']}/{repo}/actions/runs/{source}"
+          print('Verified', tag, platform, sorted(files))
+          with open(env['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print(f'**{platform} · {tag}** from [run {source}]({link})', file=summary)
+              for name in sorted(files):
+                  print(f'- {name}', file=summary)
+          if env['VERIFY_ONLY'] == 'true':
+              print('Verification only. Release unchanged.')
+              raise SystemExit(0)
+
+          def gh(*args):
+              return subprocess.run(['gh', *args], capture_output=True, text=True,
+                                    env={**env, 'GH_REPO':repo, 'GH_PROMPT_DISABLED':'1'})
+
+          def release():
+              result = gh('api', f'repos/{repo}/releases/tags/{tag}')
+              if result.returncode:
+                  if 'HTTP 404' in result.stderr:
+                      return None
+                  raise RuntimeError(result.stderr)
+              data = json.loads(result.stdout)
+              if not data['prerelease'] or data['draft'] or data.get('immutable'):
+                  raise SystemExit('Will not change a stable, draft or immutable release')
+              return {item['name']:item for item in data['assets']}
+
+          # Platforms may finish simultaneously. Re-read after create, even on a 422 or timeout.
+          for delay in [0, 5, 15]:
+              time.sleep(delay)
+              try:
+                  if release() is None:
+                      result = gh('release', 'create', tag, '--prerelease', '--target', env['TARGET_SHA'],
+                                  '--title', title, '--notes', f'Installers from [GitHub Actions]({link}).')
+                      if result.returncode:
+                          print(result.stderr)
+                  if release() is not None:
+                      break
+              except RuntimeError as e:
+                  print(e)
+          else:
+              raise SystemExit('Could not open the prerelease. Retry this upload job.')
+
+          # Retry one file at a time. Send updater metadata only after all binaries succeed.
+          for name, file in sorted(files.items(), key=lambda pair: pair[0].endswith('.yml')):
+              with file.open('rb') as stream:
+                  digest = 'sha256:' + hashlib.file_digest(stream, 'sha256').hexdigest()
+              def complete(asset):
+                  return asset and asset['state'] == 'uploaded' and asset.get('digest') == digest
+              for delay in [0, 10, 30, 60]:
+                  time.sleep(delay)
+                  try:
+                      asset = release().get(name)
+                      if complete(asset):
+                          print('Already verified:', name)
+                          break
+                      if env['RECOVERY'] == 'true' and asset and asset['state'] == 'uploaded':
+                          raise SystemExit(f'Refusing to replace a different completed asset: {name}')
+                      result = gh('release', 'upload', tag, str(file), *(['--clobber'] if asset else []))
+                      if result.returncode:
+                          print(result.stderr)
+                      if complete(release().get(name)):
+                          print('Uploaded and verified:', name)
+                          break
+                  except RuntimeError as e:
+                      print(e)
+              else:
+                  raise SystemExit('Retry this upload job for ' + name)
+          with open(env['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print(f"\n[Open release]({env['GITHUB_SERVER_URL']}/{repo}/releases/tag/{tag})", file=summary)
